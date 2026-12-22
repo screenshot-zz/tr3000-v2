@@ -130,6 +130,7 @@ jobs:
       if: "!cancelled()"
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
       run: |
         cd /workdir/openwrt
         export CCACHE_DIR=/workdir/openwrt/.ccache
@@ -141,11 +142,16 @@ jobs:
           echo "打包 ccache..."
           tar -I "zstd -T0 -3" -cf /tmp/ccache-tr3000.tar.zst .ccache
           echo "ccache 包大小: $(du -h /tmp/ccache-tr3000.tar.zst | cut -f1)"
-          gh release delete "$CCACHE_TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
-          gh release create "$CCACHE_TAG" /tmp/ccache-tr3000.tar.zst \
+          # 关键：显式 --repo，避免 gh 从 /workdir/openwrt 的 remote 推断成上游 immortalwrt/immortalwrt
+          gh release delete "$CCACHE_TAG" --repo "$GH_REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
+          if gh release create "$CCACHE_TAG" /tmp/ccache-tr3000.tar.zst --repo "$GH_REPO" \
             --title "ccache tr3000 (auto)" \
             --notes "自动保存于 $(date '+%Y-%m-%d %H:%M:%S')，用于加速下次编译。" \
-            --prerelease || echo "缓存上传失败，不影响本次结果"
+            --prerelease; then
+            echo "ccache 上传成功: $GH_REPO @ $CCACHE_TAG"
+          else
+            echo "WARNING: ccache 上传失败，下次编译将无法命中缓存"
+          fi
           rm -f /tmp/ccache-tr3000.tar.zst
         else
           echo "ccache 为空或不存在，跳过保存"
