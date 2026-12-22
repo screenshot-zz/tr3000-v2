@@ -1,23 +1,15 @@
-#
-# https://github.com/P3TERX/Actions-OpenWrt
-#
-# File: .github/workflows/openwrt-bulder.yml
-# Description: Build OpenWrt using GitHub Actions
-#
-# Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
-#
-# This is free software, licensed under the MIT License.
-# See /LICENSE for more information.
-#
-
 name: OpenWrt Builder
 
 on:
   repository_dispatch:
   workflow_dispatch:
 
+permissions:
+  contents: write   # 创建/删除 Release、上传固件
+  actions: write    # 删除旧 workflow runs
+
 env:
-  REPO_URL: https://github.com/coolsnowwolf/lede
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
   REPO_BRANCH: master
   FEEDS_CONF: feeds.conf.default
   CONFIG_FILE: .config
@@ -27,23 +19,29 @@ env:
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
+  # ---- 加速/断点配置（借鉴 ROCKNIX 的 ccache 持久化）----
+  CCACHE_TAG: ccache-tr3000         # ccache 固定 tag，独立于固件 release
+  CCACHE_MAX: 2G                    # ccache 上限，ROCKNIX 用 2G
+  BUILD_TIMEOUT: 19800              # 编译超时(秒)=5.5h，兜底防止 6h 被强制 kill
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@v4
 
     - name: Initialization environment
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        # 关键修复：只删除非核心源文件，保留 Ubuntu 24.04 的 ubuntu.sources
+        sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
         sudo docker image prune --all --force
         sudo -E apt-get -qq update
-        sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python2.7 python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+        sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
         sudo -E apt-get -qq autoremove --purge
         sudo -E apt-get -qq clean
         sudo timedatectl set-timezone "$TZ"
@@ -77,41 +75,96 @@ jobs:
         chmod +x $DIY_P2_SH
         cd openwrt
         $GITHUB_WORKSPACE/$DIY_P2_SH
+        # 确认 ccache 配置生效（DEVEL/CCACHE 必须在 defconfig 前就位）
+        grep -q '^CONFIG_CCACHE=y' .config || { echo "ERROR: CONFIG_CCACHE not enabled"; exit 1; }
 
     - name: Download package
       id: package
       run: |
         cd openwrt
         make defconfig
+        # 验证 defconfig 后 ccache 仍生效
+        grep -q '^CONFIG_CCACHE=y' .config || { echo "ERROR: ccache lost after defconfig"; exit 1; }
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
+
+    - name: Restore ccache
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        cd /workdir/openwrt
+        mkdir -p .ccache
+        URL="https://github.com/${{ github.repository }}/releases/download/${{ env.CCACHE_TAG }}/ccache-tr3000.tar.zst"
+        if curl -L --fail --silent --show-error "$URL" -o /tmp/ccache.tar.zst; then
+          echo "命中 ccache 缓存，正在解压..."
+          tar -I zstd -xf /tmp/ccache.tar.zst -C /workdir/openwrt
+          rm -f /tmp/ccache.tar.zst
+          ccache -s 2>/dev/null | head -8 || true
+        else
+          echo "无 ccache 缓存，全新编译（首次会自动建立）"
+          rm -f /tmp/ccache.tar.zst
+        fi
 
     - name: Compile the firmware
       id: compile
       run: |
         cd openwrt
         echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
-        echo "status=success" >> $GITHUB_OUTPUT
-        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
-        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
-        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+        timeout -k 60 "$BUILD_TIMEOUT" bash -c 'make -j$(nproc) || make -j1 || make -j1 V=s' && rc=0 || rc=$?
+        if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+          pkill -9 -f 'cc1plus|cc1|collect2' 2>/dev/null || true
+          echo "result=timeout" >> $GITHUB_OUTPUT
+          echo "编译超时(${BUILD_TIMEOUT}秒)"
+        elif [ "$rc" -ne 0 ]; then
+          echo "result=failed" >> $GITHUB_OUTPUT
+          echo "编译失败(rc=$rc)"
+        else
+          echo "result=success" >> $GITHUB_OUTPUT
+          grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+          [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
+          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+        fi
+
+    - name: Save ccache
+      if: "!cancelled()"
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        cd /workdir/openwrt
+        export CCACHE_DIR=/workdir/openwrt/.ccache
+        echo "=== 清理前 ==="; ccache -s 2>/dev/null | head -8 || true
+        ccache -M "$CCACHE_MAX" 2>/dev/null || true
+        ccache -c 2>/dev/null || true
+        echo "=== 清理后 ==="; ccache -s 2>/dev/null | head -8 || true
+        if [ -d .ccache ] && [ "$(du -sm .ccache | cut -f1)" -gt 1 ]; then
+          echo "打包 ccache..."
+          tar -I "zstd -T0 -3" -cf /tmp/ccache-tr3000.tar.zst .ccache
+          echo "ccache 包大小: $(du -h /tmp/ccache-tr3000.tar.zst | cut -f1)"
+          gh release delete "$CCACHE_TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$CCACHE_TAG" /tmp/ccache-tr3000.tar.zst \
+            --title "ccache tr3000 (auto)" \
+            --notes "自动保存于 $(date '+%Y-%m-%d %H:%M:%S')，用于加速下次编译。" \
+            --prerelease || echo "缓存上传失败，不影响本次结果"
+          rm -f /tmp/ccache-tr3000.tar.zst
+        else
+          echo "ccache 为空或不存在，跳过保存"
+        fi
 
     - name: Check space usage
       if: (!cancelled())
       run: df -hT
 
     - name: Upload bin directory
-      uses: actions/upload-artifact@main
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+      uses: actions/upload-artifact@v4
+      if: steps.compile.outputs.result == 'success' && env.UPLOAD_BIN_DIR == 'true'
       with:
         name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: openwrt/bin
 
     - name: Organize files
       id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      if: env.UPLOAD_FIRMWARE == 'true' && steps.compile.outputs.result == 'success' && !cancelled()
       run: |
         cd openwrt/bin/targets/*/*
         rm -rf packages
@@ -119,7 +172,7 @@ jobs:
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v4
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
@@ -127,15 +180,14 @@ jobs:
 
     - name: Generate release tag
       id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: env.UPLOAD_RELEASE == 'true' && steps.compile.outputs.result == 'success' && !cancelled()
       run: |
         echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
         touch release.txt
-        [ ${UPLOAD_GOFILE} = true && ${{ steps.gofile.outputs.url }} ] && echo "🔗 [GoFile](${{ steps.gofile.outputs.url }})" >> release.txt
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware to release
-      uses: softprops/action-gh-release@master
+      uses: softprops/action-gh-release@v2
       if: steps.tag.outputs.status == 'success' && !cancelled()
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -145,16 +197,17 @@ jobs:
         files: ${{ env.FIRMWARE }}/*
 
     - name: Delete workflow runs
-      uses: Mattraks/delete-workflow-runs@main
+      uses: Mattraks/delete-workflow-runs@v2
       with:
         retain_days: 0
         keep_minimum_runs: 2
 
     - name: Remove old Releases
-      uses: dev-drprasad/delete-older-releases@master
+      uses: dev-drprasad/delete-older-releases@v0.3.4
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
       with:
         keep_latest: 3
         delete_tags: true
+        delete_tag_pattern: '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
